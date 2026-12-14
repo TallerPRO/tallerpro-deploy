@@ -3,6 +3,7 @@
 # Todo lo demas (cada ms-tallerpro-*, api-gateway, Backend/.env con secretos, logs) queda fuera.
 /*
 !/.gitignore
+!/.gitattributes
 !/README.md
 !/DEPLOY.md
 !/docker-compose.prod.yml

@@ -1,0 +1,2 @@
+# Finales de linea LF siempre: estos archivos se montan o leen dentro de contenedores Linux.
+* text=auto eol=lf

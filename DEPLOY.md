@@ -378,33 +378,55 @@ Si `.env` se filtra, rota **todo** lo anterior y revisa los accesos.
     `eclipse-temurin:25-jre` no trae curl ni wget. Si se cambia la imagen base, revisa el
     healthcheck.
 
-## 10. Despliegue actual en AWS (Learner Lab, us-east-1)
+## 10. Despliegue actual: backend en AWS (EC2) + frontend en Azure (Storage)
+
+Montado desde cero el 2026-12-14 con los scripts de `infra/` (la cuenta AWS anterior ya no existe).
+Todo es **idempotente**: volver a ejecutar un script reutiliza lo que ya existe.
 
 | Pieza | Valor |
 |---|---|
-| EC2 | `i-0c1e8e341cdfb5832` (`tallerpro`, t3.large, Amazon Linux 2023), IP elastica `18.208.5.126` |
-| Dominio / TLS | `https://tallerproduoc.duckdns.org` (DuckDNS → IP elastica; certificado Let's Encrypt con certbot en el nginx del host) |
-| Codigo en la instancia | `/home/ec2-user/tallerpro-v2/` (compose: `Backend/docker-compose.prod.yml`, proyecto `tallerpro-prod`) |
-| API Manager | AWS API Gateway (HTTP API) `tallerpro-api` → `https://n2ek9inlu7.execute-api.us-east-1.amazonaws.com`; ruta `ANY /api/{proxy+}` → `https://tallerproduoc.duckdns.org/api/{proxy}`; throttling 50 req/s (rafaga 100). El frontend usa esta URL como `PUBLIC_BFF_BASE_URL`. |
-| Security group | `tallerpro-sg`: 22, 80, 443 (se cerro 15672) |
+| Backend | EC2 `tallerpro-backend` (t3.large, Amazon Linux 2023, 40 GB gp3, 4 GB swap) en el Learner Lab, us-east-1. IP elástica (ver `infra/.local/estado.env`). |
+| API pública | `https://<ip-con-guiones>.sslip.io/api/**` → nginx del host (TLS Let's Encrypt, renovación por cron) → api-gateway `127.0.0.1:8080`. Fuera de `/api/` y `/actuator/health`, todo 404. |
+| Frontend | Sitio web estático de la Storage Account `tallerprofrontcfb2d2` (grupo `rg-tallerpro-front`, eastus, suscripción *Azure for Students*): `https://tallerprofrontcfb2d2.z13.web.core.windows.net`. Error 404 → `app/index.html` (rutas SPA). |
+| Security group | `tallerpro-sg`: 80/443 públicos; 22 **solo desde la IP del administrador** (`infra/ssh.sh abrir`). RabbitMQ, Kafka y las BDs no publican puertos. |
+| CORS | `FRONTEND_ORIGINS` = URL del front; lo fija `deploy-backend.sh` al subir el `.env`. |
 
-nginx del host (`/etc/nginx/conf.d/tallerpro.conf`, respaldo del anterior en `~/tallerpro.conf.s3-backup`):
-`/` → frontend `127.0.0.1:8088` · `/api/` → gateway `127.0.0.1:8080` · `/actuator/health` → gateway (resto de `/actuator/` → 404) · `/kafka-ui/` → Kafka UI `127.0.0.1:8090` (profile `tools`, login + solo lectura).
+¿Por qué Storage y no Static Web Apps? *Azure for Students* tiene políticas de regiones que
+bloquean Static Web Apps en todas sus regiones. ¿Por qué no S3? El Learner Lab no permite
+CloudFront y sin HTTPS no funciona MSAL (Azure AD exige redirect URIs HTTPS y `crypto.subtle`
+necesita contexto seguro).
 
-Operacion:
+### Scripts (`infra/`, ejecutar con Git Bash desde `Backend/`)
 
-```bash
-# Acceso sin .pem (llave temporal de 60 s):
-aws ec2-instance-connect send-ssh-public-key --instance-id i-0c1e8e341cdfb5832 \
-  --instance-os-user ec2-user --ssh-public-key file://mi_llave.pub
-ssh -i mi_llave ec2-user@18.208.5.126
+| Script | Qué hace |
+|---|---|
+| `bash infra/aws-provision.sh` | Crea/completa llave SSH, security group, EC2 (cloud-init: `infra/user-data.sh`) e IP elástica. |
+| `bash infra/servidor.sh` | Certificado TLS (sslip.io, con nip.io de respaldo) y config de nginx. |
+| `bash infra/deploy-backend.sh [servicio...]` | Clona/actualiza los repos de `infra/repos.conf` en la EC2 (exactamente `origin/<rama>`), sube el `.env`, build y `up --wait`. Sin argumentos: todo menos `frontend`. |
+| `bash infra/deploy-backend.sh --env` | Solo sube el `.env` y recrea lo que cambió. |
+| `bash infra/deploy-frontend.sh` | Build de Astro con las URLs de prod y publicación en Azure (borra lo que ya no existe). |
+| `bash infra/estado.sh` | Inicia la EC2 si el Learner Lab la apagó, abre SSH a tu IP y muestra contenedores y URLs. |
+| `bash infra/ssh.sh` | SSH (`ssh.sh '<cmd>'` para un comando; `ssh.sh abrir` para tu IP nueva). |
+| `bash infra/ssh.sh tunel rabbit` | Consola RabbitMQ (DLQ `q.cmd.*.dlq`) en `http://localhost:15672`. |
+| `bash infra/ssh.sh tunel kafka-ui` | Kafka UI en `http://localhost:8090`. |
 
-cd ~/tallerpro-v2/Backend
-C="sudo docker compose -f docker-compose.prod.yml"
-$C ps -a                                   # estado
-$C --profile tools up -d kafka-ui          # Kafka UI (https://tallerproduoc.duckdns.org/kafka-ui/)
-$C build <servicio> && $C up -d <servicio> # redeploy de un servicio
-```
+Local y fuera de git (`infra/.local/`): llave `tallerpro-key.pem`, `estado.env` (IDs/URLs) y
+`known_hosts`. **Si se pierde la llave** no hay acceso SSH: guárdala en un lugar seguro.
 
-- Al terminar la sesion del Learner Lab la instancia se detiene; al iniciarla de nuevo todo vuelve solo (`restart: unless-stopped`, nginx habilitado) y la IP elastica no cambia.
-- El despliegue anterior (`~/tallerpro`, proyecto `infra`) se detuvo; sus volumenes `infra_*` se conservaron.
+### Flujo de un cambio
+
+- **Código de un microservicio:** commit + push en su repo → `bash infra/deploy-backend.sh ms-tallerpro-xxx`.
+  El script avisa si tienes cambios sin commit/push o si estás en otra rama que la de `repos.conf`.
+- **Otra rama en prod:** edita `infra/repos.conf` → `deploy-backend.sh <servicio>`.
+- **Compose / rabbitmq.conf:** push en `tallerpro-deploy` → `deploy-backend.sh` (todo).
+- **Secretos / configuración:** edita `Backend/.env` local → `deploy-backend.sh --env`.
+- **Frontend:** `bash infra/deploy-frontend.sh` (publica tu copia local).
+- **Credenciales vencidas:** AWS → copia las de *AWS Details* del Learner Lab a `~/.aws/credentials` `[default]`; Azure → `az login`.
+
+### Azure AD (MSAL)
+
+En la App Registration (`PUBLIC_AZURE_CLIENT_ID`) → Autenticación → plataforma **SPA**, deben
+estar registradas exactamente:
+
+- `https://tallerprofrontcfb2d2.z13.web.core.windows.net/auth/callback/`
+- `https://tallerprofrontcfb2d2.z13.web.core.windows.net/login/`

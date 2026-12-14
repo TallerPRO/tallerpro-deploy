@@ -10,8 +10,12 @@
 !/docker-compose.infra.yml
 !/.env.example
 !/rabbitmq/
+!/infra/
 
 # Defensa extra: nunca versionar un .env real aunque se agregue a la lista blanca por error.
 .env
 .env.*
 !.env.example
+# infra/.local: llave SSH, estado de AWS/Azure y known_hosts (nunca a git).
+/infra/.local/
+*.pem

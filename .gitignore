@@ -1,0 +1,16 @@
+# Repo tallerpro-deploy: vive en la carpeta Backend/, junto a los microservicios, que son
+# repos propios. Lista blanca: solo se versionan los archivos de despliegue.
+# Todo lo demas (cada ms-tallerpro-*, api-gateway, Backend/.env con secretos, logs) queda fuera.
+/*
+!/.gitignore
+!/README.md
+!/DEPLOY.md
+!/docker-compose.prod.yml
+!/docker-compose.infra.yml
+!/.env.example
+!/rabbitmq/
+
+# Defensa extra: nunca versionar un .env real aunque se agregue a la lista blanca por error.
+.env
+.env.*
+!.env.example

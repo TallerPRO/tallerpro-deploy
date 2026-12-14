@@ -1,0 +1,603 @@
+# =====================================================================================
+#  TallerPro - despliegue de PRODUCCION (un solo host con Docker Compose)
+# =====================================================================================
+# Levanta:
+#   - Kafka en alta disponibilidad: 3 nodos KRaft (broker + controller cada uno), RF=3,
+#     min.insync.replicas=2 + kafka-init que crea los 5 topicos (3 particiones, RF 3).
+#   - RabbitMQ en cluster de 2 nodos (colas quorum por defecto, ver rabbitmq/rabbitmq.conf).
+#   - 4 PostgreSQL (una base por microservicio).
+#   - Todos los microservicios con el perfil Spring "prod".
+#   - Flujo de llamadas: frontend -> api-gateway -> ms-tallerpro-bff -> microservicio.
+#   - Frontend (Astro estatico servido por nginx, que proxea /api/ al gateway, mismo origen).
+#
+# Toda la configuracion sale de Backend/.env (ver .env.example y DEPLOY.md):
+#
+#   cd Backend
+#   docker compose -f docker-compose.prod.yml --env-file .env config -q   # valida variables
+#   docker compose -f docker-compose.prod.yml --env-file .env build
+#   docker compose -f docker-compose.prod.yml --env-file .env up -d --wait
+#
+# Exposicion al host: SOLO frontend (FRONTEND_HTTP_PORT) y api-gateway (GATEWAY_HTTP_PORT).
+# Postgres, Kafka, RabbitMQ y los microservicios individuales NO publican puertos.
+# Kafka UI solo existe con el profile opcional "tools" y escucha unicamente en 127.0.0.1.
+#
+# Redes:
+#   apps  -> frontend, gateway y microservicios (con salida a Internet: JWKS de Azure, SMTP).
+#   datos -> red INTERNA (sin salida a Internet ni puertos publicables): BDs, Kafka, RabbitMQ.
+#
+# Las variables marcadas con ":?" son obligatorias: compose aborta si faltan o estan vacias.
+# =====================================================================================
+name: tallerpro-prod
+
+# ---------- Bloques reutilizables ----------
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+# Endurecimiento comun de los contenedores de aplicacion (Spring Boot).
+x-app-base: &app-base
+  restart: unless-stopped
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp
+  networks:
+    - apps
+    - datos
+
+# Variables comunes a todos los microservicios Spring Boot.
+x-spring-env: &spring-env
+  SPRING_PROFILES_ACTIVE: prod
+  # Redundante (application-prod.yml lo fija en true), se deja explicito por claridad.
+  TALLERPRO_JWT_ENABLED: "true"
+  AZURE_TENANT_ID: ${AZURE_TENANT_ID:?Falta AZURE_TENANT_ID en .env}
+  AZURE_API_CLIENT_ID: ${AZURE_API_CLIENT_ID:?Falta AZURE_API_CLIENT_ID en .env}
+  # Un access token v2 de Azure lleva en `aud` el client id pelado (no "api://<id>"); se aceptan
+  # ambas formas. Sin esto el gateway rechaza tokens validos (401) y el front cierra la sesion.
+  SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_AUDIENCES: ${AZURE_API_CLIENT_ID},api://${AZURE_API_CLIENT_ID}
+
+# Conexion al cluster Kafka (jobs, report, audit).
+x-kafka-client-env: &kafka-client-env
+  KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:?Falta KAFKA_BOOTSTRAP_SERVERS en .env}
+  KAFKA_REPLICAS: ${KAFKA_REPLICAS:?Falta KAFKA_REPLICAS en .env}
+
+# Conexion al cluster RabbitMQ (jobs, notify): spring.rabbitmq.addresses con ambos nodos.
+x-rabbit-client-env: &rabbit-client-env
+  RABBITMQ_ADDRESSES: ${RABBITMQ_ADDRESSES:?Falta RABBITMQ_ADDRESSES en .env}
+  RABBITMQ_USER: ${RABBITMQ_USER:?Falta RABBITMQ_USER en .env}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Falta RABBITMQ_PASSWORD en .env}
+
+# ---------- Kafka (3 nodos KRaft) ----------
+x-kafka-base: &kafka-base
+  image: apache/kafka:3.9.1
+  restart: unless-stopped
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+  deploy:
+    resources:
+      limits:
+        memory: 1g
+  networks:
+    - datos
+
+# Configuracion comun de los 3 nodos; cada servicio agrega KAFKA_NODE_ID y su listener anunciado.
+x-kafka-env: &kafka-env
+  # Mismo CLUSTER_ID en los 3 nodos (formatea el almacenamiento KRaft la primera vez).
+  CLUSTER_ID: ${KAFKA_CLUSTER_ID:?Falta KAFKA_CLUSTER_ID en .env}
+  KAFKA_PROCESS_ROLES: broker,controller
+  # Quorum de controladores KRaft (reemplaza a ZooKeeper): 3 votantes, tolera 1 caido.
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  # Solo listeners internos: Kafka no es accesible desde el host ni desde Internet.
+  KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  # Datos en el volumen persistente de cada nodo (por defecto la imagen escribe en /tmp).
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  # Alta disponibilidad: 3 copias de cada particion; una escritura con acks=all (jobs)
+  # requiere 2 replicas en sincronia => tolera la caida de 1 broker sin perder datos.
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_NUM_PARTITIONS: 3
+  # Los topicos los crea kafka-init (y los NewTopic de los servicios) con su retencion.
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
+
+x-kafka-health: &kafka-health
+  interval: 10s
+  timeout: 10s
+  retries: 18
+  start_period: 40s
+
+# ---------- RabbitMQ (cluster de 2 nodos) ----------
+x-rabbit-base: &rabbit-base
+  image: rabbitmq:4-management
+  restart: unless-stopped
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+  # Sin puertos publicados: ni AMQP (5672) ni la consola (15672) salen del host.
+  environment: &rabbit-env
+    RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Falta RABBITMQ_USER en .env}
+    RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Falta RABBITMQ_PASSWORD en .env}
+    # Secreto compartido de Erlang: ambos nodos (y rabbitmqctl) deben tener el mismo.
+    RABBITMQ_ERLANG_COOKIE: ${RABBITMQ_ERLANG_COOKIE:?Falta RABBITMQ_ERLANG_COOKIE en .env}
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+    interval: 10s
+    timeout: 10s
+    retries: 18
+    start_period: 40s
+  deploy:
+    resources:
+      limits:
+        memory: 768m
+  networks:
+    - datos
+
+x-postgres-base: &postgres-base
+  image: postgres:16-alpine
+  restart: unless-stopped
+  logging: *logging
+  security_opt:
+    - no-new-privileges:true
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+    interval: 10s
+    timeout: 5s
+    retries: 10
+    start_period: 20s
+  deploy:
+    resources:
+      limits:
+        memory: 384m
+  networks:
+    - datos
+
+# Healthcheck de las imagenes eclipse-temurin:25-jre (Ubuntu, sin curl/wget):
+# peticion HTTP minima con /dev/tcp de bash contra /actuator/health.
+x-health-temurin: &health-temurin
+  interval: 15s
+  timeout: 5s
+  retries: 10
+  start_period: 90s
+
+# Dependencias de infraestructura de los servicios que usan Kafka.
+x-depends-kafka: &depends-kafka
+  kafka-init:
+    condition: service_completed_successfully
+
+services:
+  # =========================== KAFKA (3 x KRaft) ===========================
+  kafka-1:
+    <<: *kafka-base
+    hostname: kafka-1
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092
+    volumes:
+      - kafka-1-data:/var/lib/kafka/data
+    healthcheck:
+      <<: *kafka-health
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka-1:9092 > /dev/null 2>&1"]
+
+  kafka-2:
+    <<: *kafka-base
+    hostname: kafka-2
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092
+    volumes:
+      - kafka-2-data:/var/lib/kafka/data
+    healthcheck:
+      <<: *kafka-health
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka-2:9092 > /dev/null 2>&1"]
+
+  kafka-3:
+    <<: *kafka-base
+    hostname: kafka-3
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092
+    volumes:
+      - kafka-3-data:/var/lib/kafka/data
+    healthcheck:
+      <<: *kafka-health
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka-3:9092 > /dev/null 2>&1"]
+
+  # Crea/corrige los 5 topicos (idempotente) y termina. Los servicios que usan Kafka esperan
+  # a que termine con exito (service_completed_successfully). Todos: 3 particiones, RF 3,
+  # min.insync.replicas=2, y su retencion:
+  #   jobs.events              delete, 7 dias
+  #   audit.timeline           compact, sin compactar antes de 7 dias (lo publica jobs, lo escucha audit)
+  #   jobs.events.report.DLT   delete, 30 dias
+  #   jobs.events.audit.DLT    delete, 30 dias
+  #   audit.timeline.DLT       delete, 30 dias
+  kafka-init:
+    image: apache/kafka:3.9.1
+    restart: "no"
+    logging: *logging
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP: ${KAFKA_BOOTSTRAP_SERVERS:?Falta KAFKA_BOOTSTRAP_SERVERS en .env}
+      KAFKA_REPLICAS: ${KAFKA_REPLICAS:?Falta KAFKA_REPLICAS en .env}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        BIN=/opt/kafka/bin
+        # Espera a que los 3 brokers esten registrados (un topico RF 3 los necesita a todos).
+        i=0
+        until [ "$$($$BIN/kafka-broker-api-versions.sh --bootstrap-server "$$BOOTSTRAP" 2>/dev/null | grep -c '^kafka-[0-9]:9092')" -ge "$$KAFKA_REPLICAS" ]; do
+          i=$$((i+1)); [ $$i -gt 30 ] && { echo "Brokers insuficientes"; exit 1; }
+          echo "Esperando $$KAFKA_REPLICAS brokers..."; sleep 2
+        done
+        topico() {
+          $$BIN/kafka-topics.sh --bootstrap-server "$$BOOTSTRAP" --create --if-not-exists \
+            --topic "$$1" --partitions 3 --replication-factor "$$KAFKA_REPLICAS"
+          $$BIN/kafka-configs.sh --bootstrap-server "$$BOOTSTRAP" --alter \
+            --entity-type topics --entity-name "$$1" --add-config "$$2,min.insync.replicas=2"
+        }
+        topico jobs.events            "cleanup.policy=delete,retention.ms=604800000"
+        topico audit.timeline         "cleanup.policy=compact,min.compaction.lag.ms=604800000"
+        topico jobs.events.report.DLT "cleanup.policy=delete,retention.ms=2592000000"
+        topico jobs.events.audit.DLT  "cleanup.policy=delete,retention.ms=2592000000"
+        topico audit.timeline.DLT     "cleanup.policy=delete,retention.ms=2592000000"
+        $$BIN/kafka-topics.sh --bootstrap-server "$$BOOTSTRAP" --describe \
+          --topics-with-overrides | grep -E "^Topic:" || true
+    networks:
+      - datos
+
+  # OPCIONAL (profile "tools"): no arranca con un "up" normal.
+  #   docker compose -f docker-compose.prod.yml --env-file .env --profile tools up -d kafka-ui
+  # Solo escucha en 127.0.0.1 del host (acceder por tunel SSH), exige login y es de solo lectura.
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.3.0
+    profiles: ["tools"]
+    restart: unless-stopped
+    logging: *logging
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${KAFKA_UI_PORT:-8090}:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: tallerpro-prod
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: ${KAFKA_BOOTSTRAP_SERVERS:?Falta KAFKA_BOOTSTRAP_SERVERS en .env}
+      KAFKA_CLUSTERS_0_READONLY: "true"
+      # Ruta base: en EC2 el nginx del host la publica en https://<dominio>/kafka-ui/ (TLS + login).
+      SERVER_SERVLET_CONTEXT_PATH: ${KAFKA_UI_CONTEXT_PATH:-/kafka-ui}
+      AUTH_TYPE: LOGIN_FORM
+      SPRING_SECURITY_USER_NAME: ${KAFKA_UI_USER:?Falta KAFKA_UI_USER en .env}
+      SPRING_SECURITY_USER_PASSWORD: ${KAFKA_UI_PASSWORD:?Falta KAFKA_UI_PASSWORD en .env}
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    networks:
+      - datos
+      - apps   # una red no interna es necesaria para publicar el puerto en 127.0.0.1
+
+  # =========================== RABBITMQ (cluster 2 nodos) ===========================
+  # Hostnames fijos: el nombre de nodo Erlang es rabbit@<hostname> y debe ser estable.
+  rabbitmq-1:
+    <<: *rabbit-base
+    hostname: rabbitmq-1
+    volumes:
+      - rabbitmq-1-data:/var/lib/rabbitmq
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-tallerpro.conf:ro
+
+  rabbitmq-2:
+    <<: *rabbit-base
+    hostname: rabbitmq-2
+    volumes:
+      - rabbitmq-2-data:/var/lib/rabbitmq
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-tallerpro.conf:ro
+
+  # =========================== POSTGRESQL ===========================
+  db-jobs:
+    <<: *postgres-base
+    environment:
+      POSTGRES_DB: tallerpro_jobs
+      POSTGRES_USER: ${JOBS_DB_USER:?Falta JOBS_DB_USER en .env}
+      POSTGRES_PASSWORD: ${JOBS_DB_PASSWORD:?Falta JOBS_DB_PASSWORD en .env}
+    volumes:
+      - db-jobs-data:/var/lib/postgresql/data
+
+  db-catalog:
+    <<: *postgres-base
+    environment:
+      POSTGRES_DB: tallerpro_catalog
+      POSTGRES_USER: ${CATALOG_DB_USER:?Falta CATALOG_DB_USER en .env}
+      POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Falta CATALOG_DB_PASSWORD en .env}
+    volumes:
+      - db-catalog-data:/var/lib/postgresql/data
+
+  db-report:
+    <<: *postgres-base
+    environment:
+      POSTGRES_DB: tallerpro_report
+      POSTGRES_USER: ${REPORT_DB_USER:?Falta REPORT_DB_USER en .env}
+      POSTGRES_PASSWORD: ${REPORT_DB_PASSWORD:?Falta REPORT_DB_PASSWORD en .env}
+    volumes:
+      - db-report-data:/var/lib/postgresql/data
+
+  db-audit:
+    <<: *postgres-base
+    environment:
+      POSTGRES_DB: tallerpro_audit
+      POSTGRES_USER: ${AUDIT_DB_USER:?Falta AUDIT_DB_USER en .env}
+      POSTGRES_PASSWORD: ${AUDIT_DB_PASSWORD:?Falta AUDIT_DB_PASSWORD en .env}
+    volumes:
+      - db-audit-data:/var/lib/postgresql/data
+
+  # =========================== MICROSERVICIOS ===========================
+  ms-tallerpro-catalog:
+    <<: *app-base
+    build: ./ms-tallerpro-catalog
+    image: tallerpro/ms-tallerpro-catalog:${IMAGE_TAG:-prod}
+    environment:
+      <<: *spring-env
+      DB_HOST: db-catalog
+      DB_PORT: 5432
+      DB_NAME: tallerpro_catalog
+      DB_USER: ${CATALOG_DB_USER:?Falta CATALOG_DB_USER en .env}
+      DB_PASSWORD: ${CATALOG_DB_PASSWORD:?Falta CATALOG_DB_PASSWORD en .env}
+    depends_on:
+      db-catalog:
+        condition: service_healthy
+    healthcheck:
+      <<: *health-temurin
+      test: ["CMD", "bash", "-c", 'exec 3<>/dev/tcp/127.0.0.1/8082 && printf "GET /actuator/health HTTP/1.0\r\n\r\n" >&3 && grep -q "\"UP\"" <&3']
+    deploy:
+      resources:
+        limits:
+          memory: 640m
+
+  ms-tallerpro-jobs:
+    <<: *app-base
+    build: ./ms-tallerpro-jobs
+    image: tallerpro/ms-tallerpro-jobs:${IMAGE_TAG:-prod}
+    environment:
+      <<: [*spring-env, *kafka-client-env, *rabbit-client-env]
+      DB_HOST: db-jobs
+      DB_PORT: 5432
+      DB_NAME: tallerpro_jobs
+      DB_USER: ${JOBS_DB_USER:?Falta JOBS_DB_USER en .env}
+      DB_PASSWORD: ${JOBS_DB_PASSWORD:?Falta JOBS_DB_PASSWORD en .env}
+      CATALOG_SERVICE_URL: http://ms-tallerpro-catalog:8082
+      OUTBOX_PUBLISHER_ENABLED: ${OUTBOX_PUBLISHER_ENABLED:-true}
+      OUTBOX_MAX_INTENTOS: ${OUTBOX_MAX_INTENTOS:-10}
+    depends_on:
+      <<: *depends-kafka
+      db-jobs:
+        condition: service_healthy
+      rabbitmq-1:
+        condition: service_healthy
+      rabbitmq-2:
+        condition: service_healthy
+      ms-tallerpro-catalog:
+        condition: service_healthy
+    healthcheck:
+      <<: *health-temurin
+      test: ["CMD", "bash", "-c", 'exec 3<>/dev/tcp/127.0.0.1/8081 && printf "GET /actuator/health HTTP/1.0\r\n\r\n" >&3 && grep -q "\"UP\"" <&3']
+    deploy:
+      resources:
+        limits:
+          memory: 640m
+
+  ms-tallerpro-notify:
+    <<: *app-base
+    build: ./ms-tallerpro-notify
+    image: tallerpro/ms-tallerpro-notify:${IMAGE_TAG:-prod}
+    environment:
+      <<: [*spring-env, *rabbit-client-env]
+      SMTP_ENABLED: ${SMTP_ENABLED:-false}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:?Falta SMTP_FROM en .env}
+    depends_on:
+      rabbitmq-1:
+        condition: service_healthy
+      rabbitmq-2:
+        condition: service_healthy
+    healthcheck:
+      <<: *health-temurin
+      test: ["CMD", "bash", "-c", 'exec 3<>/dev/tcp/127.0.0.1/8083 && printf "GET /actuator/health HTTP/1.0\r\n\r\n" >&3 && grep -q "\"UP\"" <&3']
+    deploy:
+      resources:
+        limits:
+          memory: 640m
+
+  ms-tallerpro-report:
+    <<: *app-base
+    build: ./ms-tallerpro-report
+    image: tallerpro/ms-tallerpro-report:${IMAGE_TAG:-prod}
+    environment:
+      <<: [*spring-env, *kafka-client-env]
+      DB_HOST: db-report
+      DB_PORT: 5432
+      DB_NAME: tallerpro_report
+      DB_USER: ${REPORT_DB_USER:?Falta REPORT_DB_USER en .env}
+      DB_PASSWORD: ${REPORT_DB_PASSWORD:?Falta REPORT_DB_PASSWORD en .env}
+    depends_on:
+      <<: *depends-kafka
+      db-report:
+        condition: service_healthy
+    healthcheck:
+      # Imagen alpine: wget de busybox (falla con HTTP 503 = DOWN).
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8085/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          memory: 640m
+
+  ms-tallerpro-audit:
+    <<: *app-base
+    build: ./ms-tallerpro-audit
+    image: tallerpro/ms-tallerpro-audit:${IMAGE_TAG:-prod}
+    environment:
+      <<: [*spring-env, *kafka-client-env]
+      DB_HOST: db-audit
+      DB_PORT: 5432
+      DB_NAME: tallerpro_audit
+      DB_USER: ${AUDIT_DB_USER:?Falta AUDIT_DB_USER en .env}
+      DB_PASSWORD: ${AUDIT_DB_PASSWORD:?Falta AUDIT_DB_PASSWORD en .env}
+    depends_on:
+      <<: *depends-kafka
+      db-audit:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8086/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          memory: 640m
+
+  # Backend for Frontend (Caso 3: JWT -> API Gateway -> BFF -> microservicio). Unico destino
+  # del gateway: revalida el JWT, reenvia /api/** al microservicio que corresponde con el mismo
+  # Authorization y arma vistas agregadas en /api/bff/** (p. ej. detalle de orden).
+  # No publica puertos y no habla con BDs/Kafka/RabbitMQ: solo red "apps".
+  ms-tallerpro-bff:
+    <<: *app-base
+    build: ./ms-tallerpro-bff
+    image: tallerpro/ms-tallerpro-bff:${IMAGE_TAG:-prod}
+    environment:
+      <<: *spring-env
+      JOBS_URL: http://ms-tallerpro-jobs:8081
+      CATALOG_URL: http://ms-tallerpro-catalog:8082
+      REPORT_URL: http://ms-tallerpro-report:8085
+      AUDIT_URL: http://ms-tallerpro-audit:8086
+    depends_on:
+      ms-tallerpro-jobs:
+        condition: service_healthy
+      ms-tallerpro-catalog:
+        condition: service_healthy
+      ms-tallerpro-report:
+        condition: service_healthy
+      ms-tallerpro-audit:
+        condition: service_healthy
+    healthcheck:
+      <<: *health-temurin
+      test: ["CMD", "bash", "-c", 'exec 3<>/dev/tcp/127.0.0.1/8084 && printf "GET /actuator/health HTTP/1.0\r\n\r\n" >&3 && grep -q "\"UP\"" <&3']
+    deploy:
+      resources:
+        limits:
+          memory: 640m
+    networks:
+      - apps
+
+  # =========================== BORDE (expuestos) ===========================
+  api-gateway:
+    <<: *app-base
+    build: ./api-gateway
+    image: tallerpro/api-gateway:${IMAGE_TAG:-prod}
+    ports:
+      # GATEWAY_BIND_ADDRESS=127.0.0.1 si solo se entra por el frontend (nginx proxea /api/).
+      - "${GATEWAY_BIND_ADDRESS:-127.0.0.1}:${GATEWAY_HTTP_PORT:-8080}:8080"
+    environment:
+      <<: *spring-env
+      # Todo /api/** va al BFF; el BFF reparte a jobs, catalog, report y audit.
+      BFF_URL: http://ms-tallerpro-bff:8084
+      FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:?Falta FRONTEND_ORIGINS en .env}
+    depends_on:
+      ms-tallerpro-bff:
+        condition: service_healthy
+    healthcheck:
+      <<: *health-temurin
+      test: ["CMD", "bash", "-c", 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf "GET /actuator/health HTTP/1.0\r\n\r\n" >&3 && grep -q "\"UP\"" <&3']
+    deploy:
+      resources:
+        limits:
+          memory: 640m
+    # El gateway no habla con BDs/Kafka/RabbitMQ: solo red "apps".
+    networks:
+      - apps
+
+  # Sitio estatico de Astro servido por nginx sin root. Las PUBLIC_* se hornean en el build
+  # (son publicas por diseno: terminan en el JS del navegador; NO poner secretos aqui).
+  frontend:
+    build:
+      context: ../Frontend
+      args:
+        PUBLIC_AZURE_CLIENT_ID: ${PUBLIC_AZURE_CLIENT_ID:?Falta PUBLIC_AZURE_CLIENT_ID en .env}
+        PUBLIC_AZURE_TENANT_ID: ${AZURE_TENANT_ID:?Falta AZURE_TENANT_ID en .env}
+        PUBLIC_AZURE_REDIRECT_URI: ${PUBLIC_AZURE_REDIRECT_URI:?Falta PUBLIC_AZURE_REDIRECT_URI en .env}
+        PUBLIC_AZURE_POST_LOGOUT_URI: ${PUBLIC_AZURE_POST_LOGOUT_URI:?Falta PUBLIC_AZURE_POST_LOGOUT_URI en .env}
+        PUBLIC_BFF_BASE_URL: ${PUBLIC_BFF_BASE_URL:?Falta PUBLIC_BFF_BASE_URL en .env}
+        PUBLIC_API_SCOPE: ${PUBLIC_API_SCOPE:?Falta PUBLIC_API_SCOPE en .env}
+        PUBLIC_WORKSHOPS: ${PUBLIC_WORKSHOPS:?Falta PUBLIC_WORKSHOPS en .env}
+        PUBLIC_ENABLE_AUDIT: ${PUBLIC_ENABLE_AUDIT:-true}
+        PUBLIC_ENABLE_REPORTS: ${PUBLIC_ENABLE_REPORTS:-true}
+    image: tallerpro/frontend:${IMAGE_TAG:-prod}
+    restart: unless-stopped
+    logging: *logging
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    ports:
+      - "${FRONTEND_BIND_ADDRESS:-0.0.0.0}:${FRONTEND_HTTP_PORT:-80}:8080"
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    networks:
+      - apps
+
+volumes:
+  kafka-1-data:
+  kafka-2-data:
+  kafka-3-data:
+  rabbitmq-1-data:
+  rabbitmq-2-data:
+  db-jobs-data:
+  db-catalog-data:
+  db-report-data:
+  db-audit-data:
+
+networks:
+  apps:
+    driver: bridge
+  datos:
+    driver: bridge
+    internal: true

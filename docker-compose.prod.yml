@@ -385,6 +385,9 @@ services:
       DB_USER: ${JOBS_DB_USER:?Falta JOBS_DB_USER en .env}
       DB_PASSWORD: ${JOBS_DB_PASSWORD:?Falta JOBS_DB_PASSWORD en .env}
       CATALOG_SERVICE_URL: http://ms-tallerpro-catalog:8082
+      # Administrador de RabbitMQ: lista colas/exchanges/bindings por la API de management
+      # (solo red interna; se prueba un nodo y, si no responde, el otro).
+      RABBITMQ_MANAGEMENT_URLS: http://rabbitmq-1:15672,http://rabbitmq-2:15672
       OUTBOX_PUBLISHER_ENABLED: ${OUTBOX_PUBLISHER_ENABLED:-true}
       OUTBOX_MAX_INTENTOS: ${OUTBOX_MAX_INTENTOS:-10}
     depends_on:

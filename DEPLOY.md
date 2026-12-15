@@ -423,10 +423,22 @@ Local y fuera de git (`infra/.local/`): llave `tallerpro-key.pem`, `estado.env` 
 - **Frontend:** `bash infra/deploy-frontend.sh` (publica tu copia local).
 - **Credenciales vencidas:** AWS → copia las de *AWS Details* del Learner Lab a `~/.aws/credentials` `[default]`; Azure → `az login`.
 
-### Azure AD (MSAL)
+### Azure AD (MSAL): modelo de 2 App Registrations (tenant `tallerprosemestral`)
 
-En la App Registration (`PUBLIC_AZURE_CLIENT_ID`) → Autenticación → plataforma **SPA**, deben
-estar registradas exactamente:
+| | App 1 · Portal | App 2 · API |
+|---|---|---|
+| Registro | `AplicacionTallerPROsemestral` (`3b120135-1566-46f2-ad6e-27e8236ff15a`) | `TallerPro` (`11da345b-f73c-4ac6-8102-bab455d52322`) |
+| Rol | SPA: inicia sesión y pide el token de la API | Recurso protegido: lo validan gateway, BFF y microservicios |
+| Configuración | Plataforma **SPA** con redirect URIs; permiso delegado `TallerPro.Access` (consentimiento de administrador concedido); sin scopes, roles ni secretos | `api://11da345b-…`, scope `TallerPro.Access`, **app roles** (Admin, JefeTaller, Mecanico, Auditor, Cliente), tokens v2; sin redirect URIs |
+| Dónde se usa | `PUBLIC_AZURE_CLIENT_ID` (front) e `infra/seed-datos.py` | `PUBLIC_API_SCOPE` (front) y `AZURE_API_CLIENT_ID` (backend: valida `aud`) |
 
-- `https://tallerprofrontcfb2d2.z13.web.core.windows.net/auth/callback/`
-- `https://tallerprofrontcfb2d2.z13.web.core.windows.net/login/`
+Los roles se asignan en **Aplicaciones empresariales → TallerPro (API) → Usuarios y grupos** y llegan en el
+claim `roles` del **access token** (el front los lee de ahí, no del ID token).
+
+Redirect URIs SPA del Portal (exactas):
+
+- `https://tallerprofrontcfb2d2.z13.web.core.windows.net/auth/callback/` y `.../login/`
+- `http://localhost:4321/auth/callback` y `http://localhost:4321/login` (desarrollo)
+
+Azure CLI no sirve para pedir tokens de la API con cuentas de Duoc (política del tenant, error
+530035): `infra/seed-datos.py` inicia sesión con el Portal en el navegador (PKCE), igual que el front.

@@ -386,6 +386,7 @@ Todo es **idempotente**: volver a ejecutar un script reutiliza lo que ya existe.
 | Pieza | Valor |
 |---|---|
 | Backend | EC2 `tallerpro-backend` (t3.large, Amazon Linux 2023, 40 GB gp3, 4 GB swap) en el Learner Lab, us-east-1. IP elástica (ver `infra/.local/estado.env`). |
+| AWS API Gateway | HTTP API `tallerpro-api` (`https://<id>.execute-api.us-east-1.amazonaws.com`, en `estado.env` como `APIGW_URL`): entrada del front. Authorizer JWT de Entra (firma, vigencia, issuer, audience y scope `TallerPro.Access`), una ruta por endpoint, CORS solo para el front y throttling 100/50. Proxy HTTP a la API pública de la EC2 conservando la ruta. |
 | API pública | `https://<ip-con-guiones>.sslip.io/api/**` → nginx del host (TLS Let's Encrypt, renovación por cron) → api-gateway `127.0.0.1:8080`. Fuera de `/api/` y `/actuator/health`, todo 404. |
 | Frontend | Sitio web estático de la Storage Account `tallerprofrontcfb2d2` (grupo `rg-tallerpro-front`, eastus, suscripción *Azure for Students*): `https://tallerprofrontcfb2d2.z13.web.core.windows.net`. Error 404 → `app/index.html` (rutas SPA). |
 | Security group | `tallerpro-sg`: 80/443 públicos; 22 **solo desde la IP del administrador** (`infra/ssh.sh abrir`). RabbitMQ, Kafka y las BDs no publican puertos. |
@@ -404,7 +405,8 @@ necesita contexto seguro).
 | `bash infra/servidor.sh` | Certificado TLS (sslip.io, con nip.io de respaldo) y config de nginx. |
 | `bash infra/deploy-backend.sh [servicio...]` | Clona/actualiza los repos de `infra/repos.conf` en la EC2 (exactamente `origin/<rama>`), sube el `.env`, build y `up --wait`. Sin argumentos: todo menos `frontend`. |
 | `bash infra/deploy-backend.sh --env` | Solo sube el `.env` y recrea lo que cambió. |
-| `bash infra/deploy-frontend.sh` | Build de Astro con las URLs de prod y publicación en Azure (borra lo que ya no existe). |
+| `bash infra/aws-apigateway.sh` | Crea/actualiza AWS API Gateway (authorizer JWT, 67 rutas, CORS, stage) y prueba 401/404/CORS. `--borrar` lo elimina. |
+| `bash infra/deploy-frontend.sh` | Build de Astro con las URLs de prod y publicación en Azure (borra lo que ya no existe). Usa `APIGW_URL` como API si existe. |
 | `bash infra/estado.sh` | Inicia la EC2 si el Learner Lab la apagó, abre SSH a tu IP y muestra contenedores y URLs. |
 | `bash infra/ssh.sh` | SSH (`ssh.sh '<cmd>'` para un comando; `ssh.sh abrir` para tu IP nueva). |
 | `bash infra/ssh.sh tunel rabbit` | Consola RabbitMQ (DLQ `q.cmd.*.dlq`) en `http://localhost:15672`. |
@@ -412,6 +414,17 @@ necesita contexto seguro).
 
 Local y fuera de git (`infra/.local/`): llave `tallerpro-key.pem`, `estado.env` (IDs/URLs) y
 `known_hosts`. **Si se pierde la llave** no hay acceso SSH: guárdala en un lugar seguro.
+
+### Validación del JWT en dos capas
+
+| Capa | Valida | Responde |
+|---|---|---|
+| AWS API Gateway | Firma (JWKS de Entra), `exp`, `iss` = tenant, `aud` = App 2 · API, scope `TallerPro.Access` | 401 sin token o token inválido; 403 sin el scope; 404 ruta no publicada |
+| BFF (Spring Security) | Lo mismo otra vez (confianza cero) + rol por prefijo de ruta | 401 / 403 por rol |
+| Microservicio | JWT + `@PreAuthorize` fino por endpoint | 403 por rol |
+
+**Nuevo endpoint en el backend:** agrégalo a `RUTAS` en `infra/aws-apigateway.sh` y vuelve a
+ejecutarlo; si no, AWS responde 404 aunque el microservicio lo tenga.
 
 ### Flujo de un cambio
 

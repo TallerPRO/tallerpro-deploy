@@ -6,7 +6,8 @@
 #
 # Se compila desde tu copia local de Frontend/ (avisa si tiene cambios sin commit).
 # Las PUBLIC_* salen de Frontend/.env.production, salvo las URLs, que se fuerzan aqui:
-#   PUBLIC_BFF_BASE_URL          = API_URL (https://<ip>.sslip.io de la EC2)
+#   PUBLIC_BFF_BASE_URL          = APIGW_URL (AWS API Gateway, infra/aws-apigateway.sh) si existe;
+#                                  si no, API_URL (https://<ip>.sslip.io de la EC2)
 #   PUBLIC_AZURE_REDIRECT_URI    = <front>/auth/callback/
 #   PUBLIC_AZURE_POST_LOGOUT_URI = <front>/login/
 # Esas dos URIs deben estar registradas (plataforma SPA) en la App Registration de Azure AD.
@@ -16,6 +17,8 @@
 source "$(dirname "$0")/comun.sh"
 az_ok
 [ -n "${API_URL:-}" ] || fallo "no hay API_URL: ejecuta antes infra/servidor.sh"
+# Entrada del front: AWS API Gateway (valida el JWT antes de llegar a la EC2) cuando esta creado.
+API_FRONT="${APIGW_URL:-$API_URL}"
 
 AZ=(--subscription "$AZ_SUSCRIPCION")
 WEB=$(az storage account show -n "$AZ_STORAGE" -g "$AZ_GRUPO" "${AZ[@]}" --query primaryEndpoints.web -o tsv)
@@ -26,10 +29,10 @@ if [ -d "$FRONTEND/.git" ]; then
   [ "$s" != 0 ] && echo "    AVISO Frontend: $s archivo(s) sin commit (se publican igual, desde tu copia local)"
 fi
 
-info "Compilando el front contra $API_URL"
+info "Compilando el front contra $API_FRONT"
 (
   cd "$FRONTEND"
-  export PUBLIC_BFF_BASE_URL="$API_URL"
+  export PUBLIC_BFF_BASE_URL="$API_FRONT"
   export PUBLIC_AZURE_REDIRECT_URI="$FRONT_URL/auth/callback/"
   export PUBLIC_AZURE_POST_LOGOUT_URI="$FRONT_URL/login/"
   npm run build --silent
@@ -76,4 +79,4 @@ comm -13 <(echo "$LOCALES") <(echo "$REMOTOS") | while read -r f; do
 done
 
 ok "Front: $FRONT_URL/"
-ok "API:   $API_URL/api/"
+ok "API:   $API_FRONT/api/"
